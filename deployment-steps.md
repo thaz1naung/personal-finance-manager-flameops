@@ -1,11 +1,22 @@
 # Personal Finance Manager – EC2 Deployment Steps
 
-Deploying the [personal-finance-manager-flameops](https://github.com/thaz1naung/personal-finance-manager-flameops) NestJS API on an Ubuntu 26.04 EC2 instance with PostgreSQL 18, Node 26.13.1 (nvm), bun, and systemd.
+Deploying the [personal-finance-manager-flameops](https://github.com/thaz1naung/personal-finance-manager-flameops) NestJS API on an Ubuntu 26.04 EC2 instance with PostgreSQL 18, Node 26.13.1 (nvm), bun, systemd, and Caddy as a reverse proxy.
 
-| Environment | Folder | Database | Port | Runs with |
-|---|---|---|---|---|
-| Prod | `/usr/local/bin/personal-finance-manager-flameops` | `pfm_db` | 3000 | systemd service |
-| Dev | `/usr/local/bin/personal-finance-manager-flameops-dev` | `pfm_dev` | 3001 | manually (`bun run start:dev`) |
+| Environment | Folder | Database | App port | Public URL (via Caddy) | Runs with |
+|---|---|---|---|---|---|
+| Prod | `/usr/local/bin/personal-finance-manager-flameops` | `pfm_db` | 3000 | `http://<EC2_PUBLIC_IP>/` | systemd service |
+| Dev | `/usr/local/bin/personal-finance-manager-flameops-dev` | `pfm_dev` | 3001 | `http://<EC2_PUBLIC_IP>:8080/` | manually (`bun run start:dev`) |
+
+```text
+Postman / browser
+      │
+      ▼
+   Caddy  ── :80   ──►  localhost:3000  (prod, systemd)
+          ── :8080 ──►  localhost:3001  (dev, manual)
+                              │
+                              ▼
+                     PostgreSQL :5432 (pfm_db / pfm_dev)
+```
 
 ---
 
@@ -278,33 +289,151 @@ bun run start:dev
 ```
 
 - Look for `Nest application successfully started` and `API: http://localhost:3001`.
-- Stop with **Ctrl+C**. Dev also stops when the terminal closes or the server reboots (this is expected).
+- Stop with **Ctrl+C**.
 - `EADDRINUSE ... 3000` means `PORT=3001` wasn't loaded: check `cat .env` and `echo $PORT`.
 
----
-
-## 9. Access from outside (Postman / browser)
-
-AWS **Security group → Edit inbound rules → Add rule**:
-
-| Type | Port | Source |
-|---|---|---|
-| Custom TCP | 3000 | My IP |
-| Custom TCP | 3001 | My IP |
-
-- Prod: `http://<EC2_PUBLIC_IP>:3000/categories`, Swagger: `/docs`
-- Dev: `http://<EC2_PUBLIC_IP>:3001/categories`
-
-> Use **My IP**, not `0.0.0.0/0`: the API has no authentication. If your home or office IP changes, update the rule.
+> **Dev has no systemd service, by choice.** It only runs while you keep it running in your terminal. It stops when you press Ctrl+C, close the terminal, lose the SSH connection, or reboot the server. Prod and Caddy are systemd services, so they keep running and start again after a reboot.
+> Before testing dev, check `curl http://localhost:3001/categories`. If it fails, start dev again (8.2).
 
 ---
 
-## 10. Troubleshooting
+## 9. Caddy reverse proxy
+
+Caddy receives requests from outside and forwards them to the apps:
+- port **80** goes to prod (`localhost:3000`)
+- port **8080** goes to dev (`localhost:3001`)
+
+The apps no longer need to be reachable directly from the internet.
+
+### 9.1 Install Caddy
+
+```bash
+sudo apt install --yes debian-keyring debian-archive-keyring apt-transport-https curl
+curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | sudo gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' | sudo tee /etc/apt/sources.list.d/caddy-stable.list
+sudo chmod o+r /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+sudo chmod o+r /etc/apt/sources.list.d/caddy-stable.list
+sudo apt update
+sudo apt install caddy
+```
+
+Check it:
+
+```bash
+caddy version
+sudo systemctl status caddy --no-pager     # active (running)
+curl http://<EC2_PUBLIC_IP>                # Caddy's default welcome page
+```
+
+> `apt install` installs Caddy system-wide, whichever folder you run it from:
+>
+> | What | Where |
+> |---|---|
+> | Program | `/usr/bin/caddy` |
+> | Config file | `/etc/caddy/Caddyfile` |
+> | Service | `caddy.service` (enabled and started automatically) |
+
+### 9.2 Configure the Caddyfile
+
+There is **one** Caddyfile for prod and dev, at `/etc/caddy/Caddyfile`. Don't put it in a project folder: the Caddy service only reads `/etc/caddy/Caddyfile`.
+
+```bash
+sudo vi /etc/caddy/Caddyfile
+```
+
+```text
+:80 {
+        reverse_proxy localhost:3000
+        log
+}
+
+:8080 {
+        reverse_proxy localhost:3001
+        log
+}
+```
+
+- `:80 { ... }` listens on port 80 (normal HTTP) for any address or IP.
+- `reverse_proxy localhost:3000` forwards each request to the app and sends back its response.
+- `log` writes each request to the logs (`journalctl -u caddy`).
+
+### 9.3 Validate and apply
+
+```bash
+sudo caddy validate --config /etc/caddy/Caddyfile    # should end with "Valid configuration"
+sudo systemctl reload caddy
+```
+
+> `WARN ... no automatic HTTPS will be applied` is expected: HTTPS needs a domain name (see 9.5).
+> `reload` applies the new config without stopping Caddy. Use it after every Caddyfile change.
+
+### 9.4 Test
+
+On the server:
+
+```bash
+curl http://localhost/categories          # prod through Caddy
+curl http://localhost:8080/categories     # dev through Caddy (dev must be running)
+```
+
+From Postman or a browser:
+
+- Prod: `http://<EC2_PUBLIC_IP>/categories`, Swagger: `http://<EC2_PUBLIC_IP>/docs`
+- Dev: `http://<EC2_PUBLIC_IP>:8080/categories`, Swagger: `http://<EC2_PUBLIC_IP>:8080/docs`
+
+### 9.5 Optional: domain name with automatic HTTPS
+
+If you have a domain, point its DNS A records at the EC2 IP (use an Elastic IP) and use the names instead of ports:
+
+```text
+api.example.com {
+        reverse_proxy localhost:3000
+}
+
+dev.example.com {
+        reverse_proxy localhost:3001
+}
+```
+
+Caddy then gets and renews HTTPS certificates automatically. Ports **80 and 443** must be open to `0.0.0.0/0` so the certificate check can reach the server.
+
+### Caddy commands
+
+| Task | Command |
+|---|---|
+| Status | `sudo systemctl status caddy --no-pager` |
+| Apply Caddyfile changes | `sudo systemctl reload caddy` |
+| Check config | `sudo caddy validate --config /etc/caddy/Caddyfile` |
+| Format Caddyfile | `sudo caddy fmt --overwrite /etc/caddy/Caddyfile` |
+| Logs | `journalctl -u caddy -f` |
+
+---
+
+## 10. AWS security group (access from outside)
+
+**EC2 → Security group → Edit inbound rules**:
+
+| Type | Port | Source | Purpose |
+|---|---|---|---|
+| SSH | 22 | My IP | Server login |
+| HTTP | 80 | My IP (or `0.0.0.0/0` if it should be public) | Prod through Caddy |
+| Custom TCP | 8080 | My IP | Dev through Caddy |
+| HTTPS | 443 | `0.0.0.0/0` | Only if you use a domain (9.5) |
+
+- Remove the old **3000** and **3001** rules. All traffic goes through Caddy now.
+- Click **Save rules** after editing.
+
+> The API has no authentication, so anyone who can reach it can read and add data. Prefer **My IP**. If your home or office IP changes, select **My IP** again.
+
+---
+
+## 11. Troubleshooting
 
 | Error | Meaning | Fix |
 |---|---|---|
-| `ECONNREFUSED` | Server reachable, app not running | `systemctl status`, `journalctl` |
-| `Request timed out` | Blocked by network | Security group rule / My IP / correct public IP |
+| `ECONNREFUSED` | Server reachable, nothing listening on that port | `systemctl status` for the app or Caddy, `journalctl` |
+| `Request timed out` | Blocked by network | Security group rule for that port / My IP / correct public IP |
+| `502 Bad Gateway` (from Caddy) | Caddy works, but the app behind it isn't running | Prod: `systemctl status personal-finance`. Dev: start it (8.2) |
 | `EADDRINUSE` | Port already in use | Use another port, or stop the other process |
 | `DATABASE_URL must be a PostgreSQL connection URL` | Variable missing or invalid | `export DATABASE_URL=...` (no `;` at the end) |
 | `not-found` from systemctl | You're on the wrong machine | Check the prompt; SSH into EC2 |
